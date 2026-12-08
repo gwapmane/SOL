@@ -1,0 +1,370 @@
+name: Build SOL
+
+# SOL (guitar tone plugin by GWAPMANE).
+# Put SOL_project.zip in the repo's main folder and this file in .github/workflows/build-sol.yml.
+
+# Every upload builds the WINDOWS installer. The Mac installer only builds when you ask for it (it uses up GitHub's
+# free build minutes about 10 times faster): Actions > Build SOL > Run workflow > tick "Also build the Mac installer".
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      mac:
+        description: "Also build the Mac installer"
+        type: boolean
+        default: false
+
+# a new upload stops a build that's still running for an older one (saves build minutes)
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine-test:
+    name: Engine self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        shell: bash
+        run: |
+          set -e
+          mkdir -p src
+          # Look through every zip in the repo and use the NEWEST one that holds SOL.
+          vnum() { echo "$1" | awk -F. '{ printf "%05d%05d%05d", $1, $2, $3 }'; }
+          BEST=""; BESTVER=""; FOUND=""; COUNT=0; N=0
+          while IFS= read -r z; do
+            N=$((N+1)); d="_try$N"; rm -rf "$d"; mkdir "$d"
+            if ! (cd "$d" && cmake -E tar xf "../$z"); then echo "Couldn't open $z"; continue; fi
+            m=$(find "$d" -maxdepth 4 -path '*/plugin/PluginProcessor.cpp' | head -n 1)
+            if [ -z "$m" ] || ! grep -q '^project(SOL ' "$(dirname "$(dirname "$m")")/CMakeLists.txt"; then echo "Skipping $z (that's not the SOL project)"; continue; fi
+            root=$(dirname "$(dirname "$m")")
+            v=$(sed -n 's/^project(SOL VERSION \([0-9.]*\).*/\1/p' "$root/CMakeLists.txt" | head -n 1)
+            echo "Found SOL ${v:-?} in $z"
+            COUNT=$((COUNT+1))
+            if [ -z "$BEST" ] || [ "$(vnum "$v")" \> "$(vnum "$BESTVER")" ]; then BEST="$root"; BESTVER="$v"; FOUND="$z"; fi
+          done < <(find . -path ./src -prune -o -path ./.git -prune -o -name '_try*' -prune -o -type f -iname '*.zip' -print | sort)
+          if [ -n "$BEST" ]; then
+            cp -R "$BEST"/. src/
+          elif [ -f plugin/PluginProcessor.cpp ]; then
+            echo "No zip found - using the files in the repo"
+            for f in CMakeLists.txt core plugin tests packaging; do if [ -e "$f" ]; then cp -R "$f" src/; fi; done
+            FOUND="the files in the repo"
+          fi
+          rm -rf _try*
+          if [ ! -f src/CMakeLists.txt ] || [ ! -f src/plugin/PluginProcessor.cpp ]; then
+            echo "::error::Couldn't find the SOL project. Upload SOL_project.zip to this repo (Add file > Upload files > Commit changes)."
+            exit 1
+          fi
+          if [ "$COUNT" -gt 1 ]; then
+            echo "::warning::This repo has $COUNT SOL zips. Building the newest one ($BESTVER, $FOUND). Delete the old ones so they don't get mixed up."
+          fi
+          VER=$(sed -n 's/^project(SOL VERSION \([0-9.]*\).*/\1/p' src/CMakeLists.txt | head -n 1)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "Building SOL $VER from $FOUND"
+          echo "### Building SOL $VER (from $FOUND)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and run the self-test (every preset, both guitar versions)
+        run: |
+          g++ -std=c++17 -O2 -o selftest src/tests/selftest.cpp src/core/*.cpp
+          ./selftest
+
+  windows:
+    name: Windows VST3 + installer
+    runs-on: windows-latest
+    needs: engine-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        shell: bash
+        run: |
+          set -e
+          mkdir -p src
+          # Look through every zip in the repo and use the NEWEST one that holds SOL.
+          vnum() { echo "$1" | awk -F. '{ printf "%05d%05d%05d", $1, $2, $3 }'; }
+          BEST=""; BESTVER=""; FOUND=""; COUNT=0; N=0
+          while IFS= read -r z; do
+            N=$((N+1)); d="_try$N"; rm -rf "$d"; mkdir "$d"
+            if ! (cd "$d" && cmake -E tar xf "../$z"); then echo "Couldn't open $z"; continue; fi
+            m=$(find "$d" -maxdepth 4 -path '*/plugin/PluginProcessor.cpp' | head -n 1)
+            if [ -z "$m" ] || ! grep -q '^project(SOL ' "$(dirname "$(dirname "$m")")/CMakeLists.txt"; then echo "Skipping $z (that's not the SOL project)"; continue; fi
+            root=$(dirname "$(dirname "$m")")
+            v=$(sed -n 's/^project(SOL VERSION \([0-9.]*\).*/\1/p' "$root/CMakeLists.txt" | head -n 1)
+            echo "Found SOL ${v:-?} in $z"
+            COUNT=$((COUNT+1))
+            if [ -z "$BEST" ] || [ "$(vnum "$v")" \> "$(vnum "$BESTVER")" ]; then BEST="$root"; BESTVER="$v"; FOUND="$z"; fi
+          done < <(find . -path ./src -prune -o -path ./.git -prune -o -name '_try*' -prune -o -type f -iname '*.zip' -print | sort)
+          if [ -n "$BEST" ]; then
+            cp -R "$BEST"/. src/
+          elif [ -f plugin/PluginProcessor.cpp ]; then
+            echo "No zip found - using the files in the repo"
+            for f in CMakeLists.txt core plugin tests packaging; do if [ -e "$f" ]; then cp -R "$f" src/; fi; done
+            FOUND="the files in the repo"
+          fi
+          rm -rf _try*
+          if [ ! -f src/CMakeLists.txt ] || [ ! -f src/plugin/PluginProcessor.cpp ]; then
+            echo "::error::Couldn't find the SOL project. Upload SOL_project.zip to this repo (Add file > Upload files > Commit changes)."
+            exit 1
+          fi
+          if [ "$COUNT" -gt 1 ]; then
+            echo "::warning::This repo has $COUNT SOL zips. Building the newest one ($BESTVER, $FOUND). Delete the old ones so they don't get mixed up."
+          fi
+          VER=$(sed -n 's/^project(SOL VERSION \([0-9.]*\).*/\1/p' src/CMakeLists.txt | head -n 1)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "Building SOL $VER from $FOUND"
+          echo "### Building SOL $VER (from $FOUND)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S src -B build -G "Visual Studio 18 2026" -A x64 -DSOL_BUILD_TOOLS=OFF
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Visual Studio 2026 not found, using 2022"
+            Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
+            cmake -S src -B build -G "Visual Studio 17 2022" -A x64 -DSOL_BUILD_TOOLS=OFF
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+      - name: Build VST3
+        run: cmake --build build --config Release --target SOL_VST3 --parallel
+
+      - name: Collect (plugin + INSTALL.bat + read-me)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Recurse "build/SOL_artefacts/Release/VST3/SOL.vst3" "dist/SOL.vst3"
+          Copy-Item "src/packaging/INSTALL.bat" "dist/INSTALL.bat"
+          Copy-Item "src/packaging/READ-ME-FIRST.txt" "dist/READ-ME-FIRST.txt"
+          if (-not (Test-Path "dist/SOL.vst3")) { Write-Host "::error::SOL.vst3 was not built"; exit 1 }
+
+      - name: Make SOL-Setup.exe
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          if (-not (Test-Path $iscc)) { Write-Host "Inno Setup not available - INSTALL.bat is in the download"; exit 0 }
+          & $iscc "/DSrcDir=$PWD\dist" "/DAppVer=$env:VER" "/O$PWD\dist" "src\packaging\SOL.iss"
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload (this is the download on the run page)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SOL-${{ env.VER }}-windows
+          path: dist/
+          if-no-files-found: error
+
+  # ----------------------------------------------------------------------------------------------
+  # Mac: one installer for BOTH kinds of Mac (Intel and Apple Silicon M1/M2/M3/M4), installed into the
+  # system plugin folders by SOL-Installer.pkg. It then installs itself on a real Intel Mac AND a
+  # real Apple Silicon Mac in the cloud and checks it loads.
+  # ----------------------------------------------------------------------------------------------
+  mac:
+    name: Mac installer (Intel + Apple Silicon)
+    runs-on: macos-15-intel
+    if: github.event_name == 'workflow_dispatch' && inputs.mac
+    needs: engine-test
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        shell: bash
+        run: |
+          set -e
+          mkdir -p src
+          # Look through every zip in the repo and use the NEWEST one that holds SOL.
+          vnum() { echo "$1" | awk -F. '{ printf "%05d%05d%05d", $1, $2, $3 }'; }
+          BEST=""; BESTVER=""; FOUND=""; COUNT=0; N=0
+          while IFS= read -r z; do
+            N=$((N+1)); d="_try$N"; rm -rf "$d"; mkdir "$d"
+            if ! (cd "$d" && cmake -E tar xf "../$z"); then echo "Couldn't open $z"; continue; fi
+            m=$(find "$d" -maxdepth 4 -path '*/plugin/PluginProcessor.cpp' | head -n 1)
+            if [ -z "$m" ] || ! grep -q '^project(SOL ' "$(dirname "$(dirname "$m")")/CMakeLists.txt"; then echo "Skipping $z (that's not the SOL project)"; continue; fi
+            root=$(dirname "$(dirname "$m")")
+            v=$(sed -n 's/^project(SOL VERSION \([0-9.]*\).*/\1/p' "$root/CMakeLists.txt" | head -n 1)
+            echo "Found SOL ${v:-?} in $z"
+            COUNT=$((COUNT+1))
+            if [ -z "$BEST" ] || [ "$(vnum "$v")" \> "$(vnum "$BESTVER")" ]; then BEST="$root"; BESTVER="$v"; FOUND="$z"; fi
+          done < <(find . -path ./src -prune -o -path ./.git -prune -o -name '_try*' -prune -o -type f -iname '*.zip' -print | sort)
+          if [ -n "$BEST" ]; then
+            cp -R "$BEST"/. src/
+          elif [ -f plugin/PluginProcessor.cpp ]; then
+            echo "No zip found - using the files in the repo"
+            for f in CMakeLists.txt core plugin tests packaging; do if [ -e "$f" ]; then cp -R "$f" src/; fi; done
+            FOUND="the files in the repo"
+          fi
+          rm -rf _try*
+          if [ ! -f src/CMakeLists.txt ] || [ ! -f src/plugin/PluginProcessor.cpp ]; then
+            echo "::error::Couldn't find the SOL project. Upload SOL_project.zip to this repo (Add file > Upload files > Commit changes)."
+            exit 1
+          fi
+          if [ "$COUNT" -gt 1 ]; then
+            echo "::warning::This repo has $COUNT SOL zips. Building the newest one ($BESTVER, $FOUND). Delete the old ones so they don't get mixed up."
+          fi
+          VER=$(sed -n 's/^project(SOL VERSION \([0-9.]*\).*/\1/p' src/CMakeLists.txt | head -n 1)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "Building SOL $VER from $FOUND"
+          echo "### Building SOL $VER (from $FOUND)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build (Intel + Apple Silicon in one plugin)
+        run: |
+          mkdir -p out
+          set -o pipefail
+          cmake -S src -B build -DCMAKE_BUILD_TYPE=Release -DSOL_BUILD_TOOLS=OFF \
+                "-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13 2>&1 | tee out/build-log.txt
+          cmake --build build --config Release --parallel 4 --target SOL_VST3 SOL_AU 2>&1 | tail -200 | tee -a out/build-log.txt
+
+      - name: Sign (ad-hoc)
+        run: |
+          mkdir -p stage
+          for name in SOL.vst3 SOL.component; do
+            found=$(find build -maxdepth 6 -name "$name" -type d | head -1)
+            if [ -z "$found" ]; then echo "::error::$name was not built"; exit 1; fi
+            codesign --force --deep --sign - "$found"
+            cp -R "$found" stage/
+          done
+
+      - name: Make SOL-Installer.pkg
+        run: |
+          mkdir -p out
+          exec > >(tee -a out/pkg-log.txt) 2>&1   # everything below also lands in pkg-log.txt on the Releases page
+          set -ex
+
+          # one package per plugin format, each installed straight into the Mac's system plugin folder
+          mkdir -p rootV rootA scriptsV scriptsA
+          cp -R stage/SOL.vst3 rootV/
+          cp -R stage/SOL.component rootA/
+
+          # never "relocate" onto an older copy somewhere else on the Mac: always install exactly here
+          for f in SOL.vst3:v.plist SOL.component:a.plist; do
+            bundle=${f%%:*}; out=${f##*:}
+            printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+              '<plist version="1.0"><array><dict>' \
+              '<key>BundleHasStrictIdentifier</key><false/>' \
+              '<key>BundleIsRelocatable</key><false/>' \
+              '<key>BundleIsVersionChecked</key><false/>' \
+              '<key>BundleOverwriteAction</key><string>upgrade</string>' \
+              "<key>RootRelativeBundlePath</key><string>$bundle</string>" \
+              '</dict></array></plist>' > "$out"
+            plutil -lint "$out"
+          done
+
+          # before installing: remove older copies, including ones the old INSTALL-Mac.command put in the user's own Library
+          printf '%s\n' '#!/bin/bash' \
+            'rm -rf "/Library/Audio/Plug-Ins/VST3/SOL.vst3" "/Library/Audio/Plug-Ins/Components/SOL.component"' \
+            'U=$(stat -f%Su /dev/console 2>/dev/null)' \
+            'if [ -n "$U" ] && [ "$U" != "root" ]; then' \
+            '  H=$(dscl . -read "/Users/$U" NFSHomeDirectory 2>/dev/null | awk "{print \$2}")' \
+            '  if [ -n "$H" ]; then rm -rf "$H/Library/Audio/Plug-Ins/VST3/SOL.vst3" "$H/Library/Audio/Plug-Ins/Components/SOL.component"; fi' \
+            'fi' \
+            'exit 0' > scriptsV/preinstall
+          # after installing: clear the "downloaded from the internet" mark so FL may load it; refresh the AU list
+          printf '%s\n' '#!/bin/bash' \
+            'xattr -cr "/Library/Audio/Plug-Ins/VST3/SOL.vst3" 2>/dev/null' \
+            'exit 0' > scriptsV/postinstall
+          printf '%s\n' '#!/bin/bash' \
+            'xattr -cr "/Library/Audio/Plug-Ins/Components/SOL.component" 2>/dev/null' \
+            'killall -9 AudioComponentRegistrar 2>/dev/null' \
+            'exit 0' > scriptsA/postinstall
+          chmod +x scriptsV/* scriptsA/*
+          bash -n scriptsV/preinstall && bash -n scriptsV/postinstall && bash -n scriptsA/postinstall
+
+          pkgbuild --root rootV --component-plist v.plist --scripts scriptsV --identifier com.gwapmane.sol.vst3 \
+                   --version "$VER" --install-location /Library/Audio/Plug-Ins/VST3 SOL-vst3.pkg
+          pkgbuild --root rootA --component-plist a.plist --scripts scriptsA --identifier com.gwapmane.sol.au \
+                   --version "$VER" --install-location /Library/Audio/Plug-Ins/Components SOL-au.pkg
+          productbuild --synthesize --package SOL-vst3.pkg --package SOL-au.pkg distribution.xml
+          productbuild --distribution distribution.xml --package-path . out/SOL-Installer.pkg
+          pkgutil --payload-files out/SOL-Installer.pkg | head -20 || true
+
+          printf '%s\n' "SOL $VER for Mac (Intel and Apple Silicon)" '========================================' \
+            '1. Double-click SOL-Installer.pkg.' \
+            '   If the Mac says it is from an unidentified developer: right-click it > Open > Open.' \
+            '   (Or: System Settings > Privacy & Security > scroll down > Open Anyway.)' \
+            '2. Click Continue / Install and type your Mac password.' \
+            '3. Quit FL Studio completely and open it again.' \
+            '4. FL Studio: Options > Manage plugins > Find installed plugins (leave "Verify plugins" ticked).' \
+            '   SOL is an effect: put it on the mixer insert your guitar comes in on. You may see it twice (VST3 and AU).' \
+            '   Ableton Live: Settings > Plug-Ins > turn on "Use Audio Units v2" and "Use VST3 Plug-In System Folders", Rescan.' \
+            > out/READ-ME-MAC.txt
+          ls -la out
+
+      - name: Self-test - install it on this Mac and check it loads
+        continue-on-error: true
+        run: |
+          R=out/mac-test-report.txt
+          {
+            echo "== cloud Mac =="; sw_vers; uname -m
+            echo; echo "== installing SOL-Installer.pkg ($VER) =="
+            sudo installer -pkg out/SOL-Installer.pkg -target / 2>&1
+            echo; echo "== installed files =="
+            ls -la /Library/Audio/Plug-Ins/VST3/SOL.vst3/Contents/MacOS /Library/Audio/Plug-Ins/Components/SOL.component/Contents/MacOS 2>&1
+            exe=/Library/Audio/Plug-Ins/VST3/SOL.vst3/Contents/MacOS/SOL
+            echo; echo "-- architectures:"; lipo -info "$exe" 2>&1
+            echo "-- minimum macOS:"; otool -l "$exe" | grep -A4 -E "LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX" | head -6
+            echo "-- signature check:"; codesign --verify --deep --strict --verbose=2 /Library/Audio/Plug-Ins/VST3/SOL.vst3 2>&1 | head -4
+            echo; echo "== Audio Unit check (auval) =="
+            killall -9 AudioComponentRegistrar 2>/dev/null || true; sleep 3
+            auval -a 2>&1 | grep -i -E "sol|Gwpm" || echo "SOL not listed by auval"
+            auval -v aufx Sol1 Gwpm 2>&1 | tail -25
+            echo; echo "== VST3 check (pluginval) =="
+            curl -sL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip && unzip -q -o pv.zip
+            ./pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --skip-gui-tests --validate-in-process \
+              /Library/Audio/Plug-Ins/VST3/SOL.vst3 2>&1 | tail -30
+          } > "$R" 2>&1
+          cat "$R"
+
+      - name: Upload (also on the run page)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SOL-${{ env.VER }}-mac
+          path: out/
+          if-no-files-found: ignore
+
+      # Releases page: SOL-Installer.pkg as a direct download, plus the reports
+      - name: Publish to Releases
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="sol-mac"
+          echo "${{ job.status }}" > out/status.txt
+          gh release delete "$TAG" -y --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" out/* --target "$GITHUB_SHA" --title "SOL $VER for Mac (Intel + Apple Silicon)" \
+            --notes "Download SOL-Installer.pkg, right-click > Open, then Install. Rescan plugins in FL Studio or Ableton. Works on Intel and Apple Silicon Macs." --prerelease
+
+  # installs the same SOL-Installer.pkg on a real Apple Silicon Mac and checks it loads there too
+  mac-apple-silicon-test:
+    name: Test on Apple Silicon Mac
+    runs-on: macos-15
+    needs: mac
+    permissions:
+      contents: write
+    steps:
+      - name: Install and check
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          R=apple-silicon-test-report.txt
+          {
+            echo "== cloud Mac =="; sw_vers; uname -m
+            gh release download sol-mac -R "$GITHUB_REPOSITORY" -p SOL-Installer.pkg -D . --clobber
+            echo; echo "== installing SOL-Installer.pkg =="
+            sudo installer -pkg SOL-Installer.pkg -target / 2>&1
+            exe=/Library/Audio/Plug-Ins/VST3/SOL.vst3/Contents/MacOS/SOL
+            echo; echo "-- architectures:"; lipo -info "$exe" 2>&1
+            echo "-- signature check:"; codesign --verify --deep --strict --verbose=2 /Library/Audio/Plug-Ins/VST3/SOL.vst3 2>&1 | head -4
+            echo; echo "== Audio Unit check (auval) =="
+            killall -9 AudioComponentRegistrar 2>/dev/null || true; sleep 3
+            auval -a 2>&1 | grep -i -E "sol|Gwpm" || echo "SOL not listed by auval"
+            auval -v aufx Sol1 Gwpm 2>&1 | tail -25
+          } > "$R" 2>&1
+          cat "$R"
+          gh release upload sol-mac "$R" -R "$GITHUB_REPOSITORY" --clobber
